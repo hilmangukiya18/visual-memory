@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "last-known-visual-memory"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["Pillow>=10", "numpy>=1.26,<3", "av>=14"]
+
+[project.optional-dependencies]
+ui = ["streamlit==1.45.1"]
+gpu = ["torch==2.6.0", "torchvision==0.21.0", "transformers==4.56.2", "opencv-python-headless==4.10.0.84"]
+
+[project.scripts]
+visual-memory = "visual_memory.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["visual_memory*"]

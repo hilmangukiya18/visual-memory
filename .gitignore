@@ -1,0 +1,17 @@
+__pycache__/
+*.egg-info/
+.venv/
+.viewer-venv/
+runs/
+*.zip
+
+.DS_Store
+.env
+.env.*
+models/
+checkpoints/
+data/
+logs/
+*.pt
+*.pth
+*.safetensors
