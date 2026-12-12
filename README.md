@@ -1,236 +1,133 @@
-# Visual Memory: Last-Known Object Location
+# Visual Memory · Where Did I Leave It?
 
-This package adds a complete *implementation* of video ingestion, requested-object detection,
-automatic target initialization, multiple-target forward tracking, event memory, timestamped
-retrieval, a Streamlit viewer/uploader, and optional local language-model query parsing.
-No model training is required. GPU inference must still be verified on Oscar; synthetic tests
-do not establish detection, segmentation, or identity accuracy.
+Upload a short video, name an object such as a phone or purse, and ask where it was last seen. The app returns the most recent accepted sighting at or before the time you choose, with a timestamp or frame number and a highlighted image you can compare against the recording.
 
-It is a separate package. Keep your existing scripts, HOOT evaluation, and frozen test results.
-Do not claim that the old benchmark results measure this new multi-target/recovery implementation.
+## How it works
 
-## 1. Install on Oscar
+1. **Sample the video.** PyAV extracts frames and preserves their video timestamps.
+2. **Find the target.** Grounding DINO proposes boxes for the object name. In automatic mode, Qwen3-VL checks candidate boxes before the app starts a track. You can also choose a box manually on a sampled frame.
+3. **Track forward and store sightings.** SAM 2.1 propagates the mask through the sequence. The app records accepted observations and looks back to the latest one at or before the query point. An empty mask contributes no new sighting.
+4. **Review the evidence.** Scrub the recording, compare the selected frame with the stored sighting, or ask the chat where an object was last seen. The chat uses the stored observations for location answers. With Qwen3-VL enabled, it can also describe a video frame.
 
-Extract the ZIP into your existing project directory so this file is at
-`/oscar/scratch/hmanguki/visual-memory/visual_memory_complete/README.md`.
+Our project work includes the rules for accepting and retrieving observations, the checks for confusing initial detections and reappearances, and the UI for inspecting that evidence. The detector, tracker, and vision-language model use pretrained weights.
 
-In an allocated GPU session:
+## Run the Streamlit demo on Oscar
 
-```bash
-module load python/3.11.11-5e66
-cd /oscar/scratch/hmanguki/visual-memory
-source .venv/bin/activate
-export HF_HOME=/oscar/scratch/hmanguki/.cache/huggingface
-export UV_CACHE_DIR=/oscar/scratch/hmanguki/.cache/uv
-cd visual_memory_complete
-uv pip install -e '.[gpu,ui]'
-python -c 'import torch; from sam2.build_sam import build_sam2_video_predictor; print(torch.cuda.is_available())'
-python -m visual_memory.cli doctor --checkpoint ../checkpoints/sam2.1_hiera_tiny.pt
-```
+Use an **NVIDIA GPU allocation** to process new uploads. The Streamlit app and Ollama run on the compute node. Open the app from your laptop through an SSH tunnel.
 
-This reuses your installed SAM 2 and CUDA-enabled PyTorch. If working in a new environment,
-install PyTorch 2.6.0 and torchvision 0.21.0 from the official CUDA 12.6 wheel index first,
-then install the existing SAM 2 repository with `SAM2_BUILD_CUDA=0`.
+### 1. Get the code and a GPU
+
+Run on the Oscar login node using your own account.
 
 ```bash
+cd "$HOME/scratch"
+git clone https://github.com/hilmangukiya18/visual-memory.git
+cd visual-memory
 interact -q gpu -g 1 -n 4 -m 32g -t 02:00:00
 ```
 
-Run the environment activation after allocation. A terminated GPU session must be replaced;
-it does not require reinstalling your environment. The code defaults to six target IDs and
-a 60-second initial segment at five sampled frames/second. Lower the number of targets or
-sampling rate if memory/latency is excessive. These are prototype resource limits.
+If you’re testing changes from an open pull request, check out its branch before installing.
 
-## 2. First integration check: existing lemon frames
+### 2. Set up the environment once
 
-Use a new run directory, separate from your original evaluated results:
+Run on the GPU node from the repository root. If you already have a working project environment, activate it and reuse the installed dependencies. Set the checkpoint path and run the final environment check.
 
 ```bash
-python -m visual_memory.cli import-frames \
-  --sequence ../data/HOOT/lemon/003 --run runs/lemon_integration
+module load python/3.11.11-5e66
+cd "$HOME/scratch/visual-memory"
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install torch==2.6.0 torchvision==0.21.0 \
+  --index-url https://download.pytorch.org/whl/cu126
+python -m pip install -e '.[gpu,ui]'
+SAM2_BUILD_CUDA=0 python -m pip install 'git+https://github.com/facebookresearch/sam2.git'
 
-python -m visual_memory.cli process \
-  --run runs/lemon_integration --objects lemon \
-  --checkpoint ../checkpoints/sam2.1_hiera_tiny.pt
-
-python -m visual_memory.cli query \
-  --run runs/lemon_integration --object lemon --frame 29
+mkdir -p checkpoints
+curl -fL https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt \
+  -o checkpoints/sam2.1_hiera_tiny.pt
+export VISUAL_MEMORY_CHECKPOINT="$PWD/checkpoints/sam2.1_hiera_tiny.pt"
+python -m visual_memory.cli doctor --checkpoint "$VISUAL_MEMORY_CHECKPOINT"
 ```
 
-This proves the new model adapters run together only after you run it successfully on Oscar.
-Frame-sequence import keeps timestamps unknown: no guessed FPS or invented wall-clock times.
-The memory rule is the existing nonempty-mask baseline. Exact prediction agreement with the
-old tracker must be checked; multi-target state management and JPEG input are implementation changes.
+Check that the last command reports CUDA available, SAM 2 available, and the checkpoint found. Grounding DINO downloads its pretrained weights on the first automatic run.
 
-## 3. New footage, one command per stage
+### 3. Start Ollama and Streamlit
 
-These commands are ready for later use; finishing the implementation does not require recording
-a new video immediately. Uploaded footage may contain personal information; this package uses
-local inference and does not upload videos to an external model API.
+With the same environment active on the GPU node, run:
 
 ```bash
-python -m visual_memory.cli prepare \
-  --video /path/to/desk.mp4 --run runs/desk_001 \
-  --sample-fps 5 --max-seconds 60
+module load ollama
+export OLLAMA_HOST=127.0.0.1:11436
+export OLLAMA_MODELS="$HOME/scratch/visual-memory-models/ollama"
+export VISUAL_MEMORY_OLLAMA_URL="http://$OLLAMA_HOST"
+export VISUAL_MEMORY_DETECTION_MODEL=qwen3-vl:8b-instruct
+export VISUAL_MEMORY_CHAT_MODEL=qwen3-vl:8b-instruct
 
-python -m visual_memory.cli process \
-  --run runs/desk_001 --objects phone wallet 'water bottle' \
-  --checkpoint ../checkpoints/sam2.1_hiera_tiny.pt
-
-python -m visual_memory.cli query \
-  --run runs/desk_001 --object phone --seconds 12
+mkdir -p "$OLLAMA_MODELS"
+ollama serve > ollama.log 2>&1 &
 ```
 
-Quotes preserve multiword prompts. Do not separate prompts with periods in the CLI.
-If several phones are tracked, retrieval asks for a target ID. Repeat with `--target-id 2`.
-The IDs identify model tracks, not ownership or proven identity.
-
-The manifest records actual decoded frame timestamps relative to the first video frame.
-The sampling schedule can miss brief appearances. Boxes refer to the saved/resized image,
-not the original full-resolution footage. Only right-angle display rotation is supported;
-verify phone-video orientation in the first frame. HDR tone mapping is not implemented.
-
-## 4. Optional appearance-based recovery
-
-Recovery is disabled by default. SAM 2 may recover on its own without detector corrections.
-Opt-in recovery uses a frozen DINOv2 crop embedding from initial detection, same-category
-candidates, cosine threshold, competing-candidate/target margins, and two consecutive
-spatially consistent detector observations. It can still confuse similar objects.
+Wait a few seconds. Check the server and the model before starting the app. The first pull is approximately 6 GB. If `ollama list` already shows the exact tag, skip the pull.
 
 ```bash
-python -m visual_memory.cli process \
-  --run runs/prepared_recovery_experiment --objects phone \
-  --checkpoint ../checkpoints/sam2.1_hiera_tiny.pt \
-  --recovery --recovery-similarity 0.7
+curl -fsS "$VISUAL_MEMORY_OLLAMA_URL/api/version"
+ollama list
+ollama pull qwen3-vl:8b-instruct
+hostname -I
+python -m streamlit run app.py --server.address 127.0.0.1 \
+  --server.port 8502 --server.fileWatcherType none
 ```
 
-The prepared run must be fresh; already processed runs cannot be overwritten.
-The defaults 0.7/0.05/two confirmations are experimental engineering choices, not calibrated
-thresholds. Tune only on development footage; use new held-out footage to evaluate changes.
-Your previously inspected plant sequence is unsuitable as a new untouched test for further tuning.
-Recovery confirmations never backfill an earlier memory snapshot.
+Leave this terminal open. Copy the compute node’s current `172.20…` address from `hostname -I`.
 
-An unmatched detection with the same category as a lost target is deliberately left unresolved
-instead of creating an assumed new instance. This prevents automatic duplicate IDs, but means
-a genuinely new same-category object may not initialize until ambiguity is resolved.
+### 4. Open the app from your laptop
 
-Optional `--min-component-area 2` removes isolated pixels. Default 1 preserves raw masks.
-Cleanup changes geometry, not evidence of physical presence, and can remove legitimate tiny regions.
-
-## 5. Portable result bundle and Mac interface
-
-On Oscar:
+In a separate **laptop** terminal, replace `YOUR_NETID` in both places and `GPU_IP` with the address printed by the GPU node.
 
 ```bash
-python -m visual_memory.cli bundle \
-  --run runs/lemon_integration --output lemon_integration.zip
+ssh -N -o ExitOnForwardFailure=yes \
+  -J YOUR_NETID@ssh.ccv.brown.edu \
+  -L 127.0.0.1:8502:127.0.0.1:8502 YOUR_NETID@GPU_IP
 ```
 
-Copy the ZIP to your Mac. It includes sampled images, predicted masks, manifest, detections,
-and memory with relative paths. Original footage and weights are not included.
+Keep the tunnel open and visit [http://127.0.0.1:8502](http://127.0.0.1:8502). If your allocation expires, request a new one, restart both services there, and tunnel to the new node address.
 
-On your Mac, extract this source package and create a separate viewer environment:
+## Try one recording
+
+1. Select **Upload a video** and choose a short MP4. A 2–5 second clip is a good first test.
+2. Enter an object name, such as `cell phone`. In **Processing settings**, choose **Automatic detection** and start at **5 sampled frames per second**. Set **Maximum seconds to process** to cover your clip.
+3. Click **Track objects**. When the run finishes, open **Review recording** and move **Look back from** to a moment when the object is hidden. Compare the selected frame with the highlighted last stored sighting.
+4. In **Ask about the video**, try “Where was the cell phone last seen?” or “Show me frame 3.” With the Ollama model selected, try “What’s visible here?” If needed, use **Download evidence** to inspect the saved image and observation data.
+
+If automatic detection struggles, choose **Manual box**, prepare frames, and mark the object on a frame where it is clearly visible. That path bypasses automatic candidate verification.
+
+### View an existing result without a GPU
+
+If a teammate has shared a completed result ZIP, you can run the viewer on your laptop from this package folder:
 
 ```bash
-cd visual_memory_complete
-python3 -m venv .viewer-venv
-source .viewer-venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -e '.[ui]'
-python -m streamlit run app.py --server.address 127.0.0.1
+python -m streamlit run app.py --server.port 8502 --server.fileWatcherType none
 ```
 
-Open http://localhost:8501 and choose **Import a result bundle**. Upload the result ZIP.
-Choose a recording, object, optional target ID, and query-frame cutoff. The interface shows
-the query frame alongside the past highlighted observation.
+Open [http://127.0.0.1:8502](http://127.0.0.1:8502) and choose **Import a result bundle**. Viewing and literal object queries work without Ollama. You can create a portable ZIP from a completed run with `python -m visual_memory.cli bundle --run runs/RUN_NAME --output result.zip`.
 
-The same interface supports direct video upload/processing if run on an allocated CUDA machine
-with the GPU dependencies and SAM 2 installed. The Mac viewer does not run CUDA inference.
-For the simplest Oscar-to-Mac workflow use the CLI and result bundles; no public server is needed.
+## What to check during testing
 
-## 6. Chat and optional small language model
+- Does the first highlighted region cover the intended object?
+- While it’s hidden, does the returned sighting still point to the last visible portion of the clip?
+- When it returns, does the sighting update to the same object? Watch for switches to nearby objects that look alike.
 
-Without a language model, chat supports literal configured labels and explicit cutoffs:
-`Where was the phone at 5 seconds?`, `show phone at frame 20`, `phone target 2`.
-The selected frame is used when no cutoff is stated. This fallback is not an SLM.
+A sighting is evidence from a past frame. A missed detection, a brief appearance between sampled frames, or tracking drift can affect the result. Appearance-based recovery is experimental and starts disabled. For a bug report, share the object prompt, sample rate, query time or frame, expected result, and a screenshot if the footage is okay to share.
 
-For local SLM use, install Ollama on the machine serving the viewer, pull a compatible small
-instruction model, and enter its installed model name in the interface. No model is bundled
-or automatically downloaded by this package. Model choice depends on your Mac's RAM and OS.
-Ollama's local service must be available at http://127.0.0.1:11434.
+Keep model weights, environments, raw videos, datasets, logs, checkpoints, and generated runs out of Git. Share result bundles or sample media separately when you have permission.
 
-One small example is `qwen2.5:1.5b` (about a 986 MB model download; runtime memory is higher).
-If Ollama is already installed and running, download it with:
+## References
 
-```bash
-ollama pull qwen2.5:1.5b
-```
-
-Then enter `qwen2.5:1.5b` in the model field. Current Ollama macOS releases require macOS 14
-or newer; Apple M-series Macs use CPU/GPU acceleration, and Intel Macs use CPU inference.
-Check your own OS and memory before installation. See https://docs.ollama.com/macos and
-https://ollama.com/library/qwen2.5:1.5b. This example is not bundled or benchmarked here.
-
-The SLM parses structured intent only: label, target ID, and optional timestamp/frame.
-The application validates the intent and runs retrieval. Final factual wording is deterministic
-from memory; the model never invents a timestamp, frame path, location, or sighting.
-Unknown objects return a 'not processed' response. Unsupported or ambiguous language may require
-rephrasing. This is single-turn querying, not an unrestricted conversational assistant.
-
-## 7. Tests and honest completion criteria
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Tests cover delayed initialization, no detection, multiple instances, ambiguity, empty-mask memory,
-identity-unresolved detection handling, recovery confirmation, no future leakage, portable paths,
-failed-run handling, query bounds, and real video decoding/timestamp sampling with synthetic footage.
-They use fake detector/SAM adapters. They do not download weights or validate actual GPU inference.
-
-Before declaring the final project complete:
-
-1. Run the lemon integration check on Oscar; inspect masks and initialization.
-2. Import its result ZIP on the Mac; test frame selection and literal chat.
-3. Verify two target IDs on footage containing multiple requested objects.
-4. Verify a real video's timestamps, orientation, missing-target behavior, and exported retrieval.
-5. If enabling recovery or an SLM, test them separately and report their limitations.
-
-`memory.partial.json` is a progress/failure record, never a completed result. No resume is
-implemented: after an interrupted model run, prepare a fresh run rather than manually deleting
-the failure marker. All existing research data stays outside these new run directories.
-
-## Source map
-
-* `visual_memory/video.py`: video preparation and frame-only import.
-* `visual_memory/models.py`: Grounding DINO, SAM 2, and DINOv2 adapters.
-* `visual_memory/pipeline.py`: target lifecycle, optional recovery, observation logging.
-* `visual_memory/core.py`: causal queries, ambiguity, portable assets, evidence rendering.
-* `visual_memory/chat.py`: literal query parsing and optional Ollama structured intent.
-* `visual_memory/cli.py`: prepare/import/process/query/export commands.
-* `app.py`: upload, local viewer, retrieval, and chat interface.
-
-## Upstream references
-
-* Grounding DINO: https://huggingface.co/docs/transformers/v4.56.2/en/model_doc/grounding-dino
-* SAM 2: https://github.com/facebookresearch/sam2
-* DINOv2: https://huggingface.co/facebook/dinov2-small
-* PyAV: https://pyav.org/docs/stable/api/time.html
-* Ollama structured outputs: https://docs.ollama.com/capabilities/structured-outputs
-
-Keep upstream model and dataset citations/licenses in your final project report.
-
-## Downloadable review example
-
-[Download the processed lemon example](https://github.com/hilmangukiya18/visual-memory/releases/download/review-demo-v1/lemon_fixed_v2.zip).
-
-Run the local viewer and import this ZIP. Query frame 29 should retrieve
-the sighting at frame 23. No GPU is required to view this example.
-
-The example contains frames from HOOT, sequence lemon/003:
-https://www.hootbenchmark.org/
-
-Dataset license: Creative Commons Attribution-NonCommercial-ShareAlike 4.0:
-https://creativecommons.org/licenses/by-nc-sa/4.0/
-
-Reference: Gozde Sahin and Laurent Itti, “HOOT: Heavy Occlusions in
-Object Tracking Benchmark,” WACV 2023.
+- [Brown CCV Oscar GPU guide](https://docs.ccv.brown.edu/oscar/gpu-computing/gpus)
+- [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-tiny) and [SAM 2.1](https://github.com/facebookresearch/sam2)
+- [Qwen3-VL on Ollama](https://ollama.com/library/qwen3-vl:8b-instruct)
+- [HOOT benchmark](https://www.hootbenchmark.org/) for annotated occlusion examples

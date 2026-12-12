@@ -1,6 +1,9 @@
 """Optional SLM parses intent only. All factual replies come from stored evidence."""
+import base64
+import io
 import json
 import math
+import os
 import re
 from urllib.request import Request, urlopen
 
@@ -41,7 +44,7 @@ def _literal_cutoffs(question):
             "seconds": float(seconds[1]) if seconds else None}
 
 
-def parse_question(question, labels, *, model=None, default_label=None):
+def parse_question(question, labels, *, model=None, default_label=None, context=None):
     """Never let generated output choose paths or fabricate sightings.
 
     The optional local Ollama model returns only a label, target ID, and cutoff.
@@ -79,11 +82,14 @@ def parse_question(question, labels, *, model=None, default_label=None):
                        "Do not substitute a selected object for an explicit unknown object. "
                        "Application-verified object, if any: " + str(forced_label) +
                        ". Output schema: " + json.dumps(schema))
+        if context is not None:
+            instruction += " Recent recording context: " + json.dumps(context)
         payload = {"model": model, "stream": False, "format": schema,
                    "options": {"temperature": 0, "num_ctx": 2048, "num_predict": 192},
                    "messages": [{"role": "system", "content": instruction},
                                 {"role": "user", "content": question}]}
-        request = Request("http://127.0.0.1:11434/api/chat", data=json.dumps(payload).encode(),
+        endpoint = os.environ.get("VISUAL_MEMORY_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+        request = Request(endpoint + "/api/chat", data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"})
         with urlopen(request, timeout=120) as response:
             data = json.load(response)
@@ -103,8 +109,74 @@ def parse_question(question, labels, *, model=None, default_label=None):
             raise ValueError("Invalid model-generated time")
         if result.get("frame_id") is not None and value is not None:
             raise ValueError("Specify a frame or a timestamp, not both")
+        literal = _literal_cutoffs(question)
+        if literal["frame_id"] is not None or literal["seconds"] is not None:
+            result.update(frame_id=literal["frame_id"], seconds=literal["seconds"])
+        if literal["track_id"] is not None:
+            result["track_id"] = literal["track_id"]
         return {k: result.get(k) for k in ("label", "track_id", "frame_id", "seconds")}
     # Transparent fallback supports literal object labels, not unrestricted NLP.
     if forced_label is None:
         raise ValueError("Name an object explicitly, or enable a local language model")
     return {"label": forced_label, **_literal_cutoffs(question)}
+
+
+def describe_frame(question, image, *, frame_id, seconds, model, history, prior_sighting=None):
+    """Answer a visual question with a real frame and bounded recording context."""
+    image = image.convert("RGB")
+    image.thumbnail((896, 896))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=90)
+    context = {"frame_id": frame_id, "seconds": seconds, "prior_sighting": prior_sighting}
+    messages = [{"role": "system", "content": (
+        "You answer questions about a recording. Describe only evidence visible in the supplied image. "
+        "Use recent chat to resolve references, but treat prior chat as conversation, not verified evidence. "
+        "A stored sighting is a past observation, never proof of current location or identity. "
+        "If the image cannot answer a question, say what is uncertain. "
+        "Ground your answer in the supplied frame. Recording metadata: " + json.dumps(context)
+    )}]
+    for exchange in history[-3:]:
+        messages.append({"role": "user", "content": exchange["question"][:1000]})
+        messages.append({"role": "assistant", "content": exchange["reply"][:1000]})
+    messages.append({"role": "user", "content": question,
+                     "images": [base64.b64encode(buffer.getvalue()).decode("ascii")]})
+    payload = {"model": model, "stream": False, "messages": messages,
+               "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 256}}
+    endpoint = os.environ.get("VISUAL_MEMORY_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    request = Request(endpoint + "/api/chat", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=120) as response:
+        data = json.load(response)
+    reply = (data.get("message") or {}).get("content")
+    if data.get("done_reason") == "length" or not isinstance(reply, str) or not reply.strip():
+        raise ValueError("The vision model returned an incomplete answer. Try a shorter question.")
+    return reply.strip()
+
+
+def position_lookup(question):
+    """Normalize common position requests to the existing object lookup grammar."""
+    exact = re.match(r"^\s*where\s+exactly\s+", question, re.I)
+    if exact:
+        return "Where " + question[exact.end():]
+    if re.match(r"^\s*where\b", question, re.I) and re.search(r"\bexactly\b", question, re.I):
+        return re.sub(r"\s+exactly\b", "", question, flags=re.I)
+    match = re.fullmatch(
+        r"\s*(?:(?:can you|could you)\s+)?(?:(?:what (?:is|are)|give me|tell me|show me)\s+)?(?:the\s+)?(?:exact\s+)?"
+        r"(?:pixel\s+)?(?:position|location|coordinates|bounding box)"
+        r"(?:\s+of\s+(?P<object>.+?))?(?:\s+(?P<time>(?:at|as of|before)\s+.+?))?[?.!]?\s*",
+        question, re.I,
+    )
+    if match:
+        target = match["object"] or "it"
+        if target.casefold() in {"the object", "the target"}:
+            target = "it"
+        return "Where was " + target + (" " + match["time"] if match["time"] else "")
+    return None
+
+
+def pixel_position(sighting):
+    x1, y1, x2, y2 = sighting["box"]
+    center = ((x1 + x2) / 2, (y1 + y2) / 2)
+    return (f"Frame {sighting['frame_id']} position in pixels, measured from the image’s top-left corner. "
+            f"Bounding box ({x1:g}, {y1:g}) to ({x2:g}, {y2:g}). "
+            f"Box center ({center[0]:g}, {center[1]:g}).")

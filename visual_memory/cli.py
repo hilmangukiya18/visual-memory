@@ -27,9 +27,33 @@ def main():
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--detection-stride", type=int, default=1)
     p.add_argument("--max-targets", type=int, default=6)
+    p.add_argument("--instances-per-label", type=int, default=1,
+                   help="Maximum targets per requested label; larger values allow unverified extra instances")
     p.add_argument("--min-component-area", type=int, default=1)
     p.add_argument("--recovery", action="store_true", help="Experimental; defaults are not calibrated identity guarantees")
     p.add_argument("--recovery-similarity", type=float, default=0.7)
+    p.add_argument("--verification", choices=("off", "shadow", "initialize", "enforce"), default="off",
+                   help="Initialize verifies detection and explicit recovery boxes before prompting SAM")
+    p.add_argument("--verifier-model", default="qwen2.5vl:7b")
+    p.add_argument("--verifier-url", default="http://127.0.0.1:11435")
+    p.add_argument("--verify-every", type=int, default=1,
+                   help="Review every Nth frame and initialization; enforce mode skips memory updates on unchecked frames")
+    p.add_argument("--verifier-max-calls", type=int, default=128)
+    p.add_argument("--color-gate", choices=("off", "shadow", "enforce"), default="off")
+    p.add_argument("--color-conflict-below", type=float, default=0.2)
+    p.add_argument("--color-compatible-above", type=float, default=0.6)
+    p.add_argument("--init-frame", type=int, help="Prepared frame ID for a single manually selected target")
+    seed = p.add_mutually_exclusive_group()
+    seed.add_argument("--init-box", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
+                      help="Target box in pixels of the PREPARED frame, not the original video")
+    seed.add_argument("--init-box-normalized", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
+                      help="Target box as fractions of prepared width/height, between 0 and 1")
+    p = commands.add_parser("preview-target", help="Preview a manual box without running any models")
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--init-frame", type=int, required=True)
+    seed = p.add_mutually_exclusive_group(required=True)
+    seed.add_argument("--init-box", type=float, nargs=4)
+    seed.add_argument("--init-box-normalized", type=float, nargs=4)
     p = commands.add_parser("query")
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--object", required=True)
@@ -76,10 +100,24 @@ def main():
         elif args.command == "process":
             from .pipeline import Settings, run_pipeline
             settings = Settings(detection_stride=args.detection_stride, max_targets=args.max_targets,
+                                max_instances_per_label=args.instances_per_label,
                                 min_component_area=args.min_component_area, recovery=args.recovery,
-                                recovery_similarity=args.recovery_similarity)
+                                recovery_similarity=args.recovery_similarity,
+                                verification=args.verification, verifier_model=args.verifier_model,
+                                verifier_url=args.verifier_url, verify_every=args.verify_every,
+                                verifier_max_calls=args.verifier_max_calls,
+                                init_frame=args.init_frame, init_box=args.init_box,
+                                init_box_normalized=args.init_box_normalized,
+                                color_gate=args.color_gate,
+                                color_conflict_below=args.color_conflict_below,
+                                color_compatible_above=args.color_compatible_above)
             result = run_pipeline(args.run, args.objects, settings=settings, checkpoint=args.checkpoint)
             print(f"Completed: {len(result['targets'])} targets; {args.run / 'memory.json'}")
+        elif args.command == "preview-target":
+            from .selection import preview_selection
+            selection = preview_selection(args.run, args.init_frame, args.init_box, args.init_box_normalized)
+            print(json.dumps(selection, indent=2))
+            print(args.run / "selection" / "preview.jpg")
         elif args.command == "query":
             memory = read_json(args.run / "memory.json")
             result = retrieve(memory, args.object, frame_id=args.frame, seconds=args.seconds, track_id=args.target_id)
@@ -101,7 +139,7 @@ def main():
             with zipfile.ZipFile(args.output, "x", zipfile.ZIP_DEFLATED) as archive:
                 for name in ("manifest.json", "memory.json", "detections.json"):
                     archive.write(args.run / name, name)
-                for folder in ("frames", "masks"):
+                for folder in ("frames", "masks", "verification", "color_audits"):
                     for path in sorted((args.run / folder).rglob("*")):
                         if path.is_file():
                             archive.write(path, path.relative_to(args.run))
